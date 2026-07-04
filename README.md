@@ -19,13 +19,22 @@ xcorr_cc 是基于原生 CUDA 的 GMTSAR `xcorr` 模块加速实现，用于计�
 
 ```bash
 cd xcorr_cc
-make                   # 自动检测 GPU 架构（nvidia-smi compute_cap，回退 sm_70）
-make CUDA_ARCH=sm_89   # 手动指定（如 RTX 4090）
+make                   # 自动检测 GPU 架构（detect_arch.cu → nvidia-smi compute_cap，回退 sm_70）
+make CUDA_ARCH=sm_89   # 手动指定（如 RTX 4090 用 sm_89、H100 用 sm_90）
 make print-config      # 打印探测到的 nvcc / 架构 / 路径
 make clean             # 清理 *.o 与可执行文件
 ```
 
-> 已验证：在上表环境下 `make clean && make` 干净编译，自动选中 `sm_89`，产出可用的 `xcorr_cc`。若 GPU 架构探测失败，用 `make CUDA_ARCH=sm_XX` 显式指定。
+### GPU 架构兼容性
+- **架构自动检测**：`detect_arch.cu` 读取本机 compute capability（失败则退回 `nvidia-smi`，再退回 `sm_70`）；也可 `make CUDA_ARCH=sm_XX` 显式指定。
+- **已验证可编译架构**：`sm_50 / 52 / 60 / 70 / 75 / 80 / 86`（CUDA 11.5 实测）。`sm_50/52`（Maxwell）无硬件双精度 `atomicAdd`，源码内置软件回退（`__CUDA_ARCH__ < 600`），对新架构零开销。
+- **架构 ↔ CUDA 版本**：`sm_89`(Ada/RTX 4090) 需 **CUDA ≥ 11.8**，`sm_90`(Hopper) 需 **CUDA ≥ 12.0**——这是工具链要求，源码本身架构无关。
+
+### 老工具链 / 系统版 CUDA
+- **系统版 CUDA**（nvcc 在 `/usr/bin`、无 `/usr/local/cuda`，如 Ubuntu `nvidia-cuda-toolkit`）：用 `./build_local.sh`（自动指向 `/usr` 头/库并自动探测架构）。
+- **CUDA ≤ 11.5 + gcc ≥ 11** 报 `std_function.h: parameter packs not expanded` 时：先跑 `scripts/make_gcc11_compat.sh` 从本机 libstdc++ 生成补丁头（写到 git-ignored 的 `cuda11_gcc11_fix/`，Makefile 会自动 `-I` 进去），再 `make`。**CUDA ≥ 11.6 无需此步**。
+
+> 标准 `/usr/local/cuda` + CUDA ≥ 11.6 环境直接 `make clean && make` 即可，无需上述任何附加步骤。
 
 ## 基本用法
 
@@ -33,15 +42,31 @@ make clean             # 清理 *.o 与可执行文件
 xcorr_cc master.PRM aligned.PRM [options]
 ```
 
-输出文件 `freq_xcorr.dat`，每行格式：
+输出文件 `freq_xcorr.dat`，每行格式（**第 6 列 `peak_snr` 为新增**）：
 ```
- x_pixel  x_offset  y_pixel  y_offset  correlation
+ x_pixel  x_offset  y_pixel  y_offset  correlation  peak_snr
 ```
 
 - `x_pixel`, `y_pixel`: 采样点在主影像中的像素坐标（距离向, 方位向）
 - `x_offset`: 距离向偏移量（像素），正值表示辅影像相对主影像在距离向正方向偏移
 - `y_offset`: 方位向偏移量（像素），正值同理
 - `correlation`: 归一化互相关系数（0-100），越高表示匹配越可靠
+- `peak_snr`: **相关面峰显著性** = (峰值 − 面均值)/面标准差。尖锐唯一峰得分高；混在众多旁瓣里的杂峰得分低。**用于剔除极大异常值（gross outlier）**——很多杂峰的 `correlation` 中等能过阈值，但 `peak_snr` 很低。经验：正常点中位 ~9，杂峰点中位 ~5；`peak_snr > 5~6` 可去除约 90–97% 的杂峰，仅损失少量好点。
+
+### 异常值抑制 + 一键地理编码（集成后处理）
+
+`xcorr_cc` 算完 `freq_xcorr.dat` 后，**若当前目录存在 `trans.dat` 会自动**：按 `correlation`、`peak_snr`、搜索边界过滤 → 转米 → `blockmedian`/`xyz2grd` 网格化 → `proj_ra2ll.csh` 地理编码，直接产出 `azi_offset_ll.grd` / `rng_offset_ll.grd`，无需再手动跑 `pot_geocode.csh`（需 GMT + GMTSAR 在 PATH）。
+
+| 选项 | 说明 |
+|------|------|
+| `-snr n` | 地理编码过滤的相关阈值（默认 10；`0` = 不按相关过滤） |
+| `-psnr n` | 峰显著性阈值，剔除杂峰（默认 5；`0` = 不按 peak_snr 过滤） |
+| `-no_geocode` | 即使有 `trans.dat` 也**完全手动**：只出 `freq_xcorr.dat`，网格化/地理编码全交给用户 |
+| `-no_blockmedian` | 网格化用**原始 `xyz2grd`**（保留全部点、不去毛刺），而非默认的 `blockmedian` + 3×3 中值去毛刺 |
+
+> **blockmedian 去毛刺（默认开，`-no_blockmedian` 关）**：`blockmedian` 网格化后接 `gmt grdfilter -Fm3 -Dp -Nr` 3×3 中值滤波，**保覆盖去尖峰**——实测方位向残余尖峰(|z|>50m) 22→5、场 std 25.7→4.2m，椒盐噪声消除、相干斑块显露；`-Nr` 保持有效点数不变。要保留原始逐点值自行处理则加 `-no_blockmedian`。
+>
+> 独立脚本 `pot_geocode.csh` 也新增第 9 个可选参数 `psnr`（默认 5），并对旧的 5 列文件自动跳过该过滤。
 
 ---
 
@@ -121,8 +146,8 @@ yinc = (num_lines    - 2*(ysearch + 2*ysearch)) / (ny + 1)
 ### freq_xcorr.dat 格式
 
 ```
- x_pixel  x_offset  y_pixel  y_offset  correlation
- 4164     0.156     882      0.000     73.65
+ x_pixel  x_offset  y_pixel  y_offset  correlation  peak_snr
+ 4164     0.156     882      0.000     73.65        14.20
 ```
 
 - **x_offset**：正值 = 辅影像在距离向远离卫星方向偏移。对于升轨右视SAR，正值对应 LOS 远离方向（可能是地面远离卫星运动或地表沉降）
@@ -269,7 +294,7 @@ xcorr_cc 基于 xcorr3 CUDA 实现，修复了以下问题：
 
 1. **Bug #1 (slave 距离向坐标)**: 原 xcorr3 错误地将方位向拉伸参数 (astretcha) 应用于距离向。xcorr_cc 修复为仅对方位向应用，与原版 GMTSAR xcorr 一致。
 
-2. **Bug #2 (FFT 零填充 Y-Nyquist)**: 亚像素插值的 2D FFT 零填充未正确处理 Y 方向 Nyquist 频率的分裂，导致插值伪影。xcorr_cc 对 X 和 Y 方向的 Nyquist 均做正确的能量分裂。
+2. **Bug #2 (FFT 零填充 Nyquist) — 现为可选，默认关闭**: 亚像素插值的 2D FFT 零填充可对 X/Y 方向 Nyquist 频率做对称能量分裂（0.5/0.5），消除插值伪影。**默认关闭**，与原版 GMTSAR `fft_arrange_interpolate`（不分裂 Nyquist）逐点一致，便于复现参考实现；加 `-nyquist_split` 开启分裂。与原版逐点对比（真实 S1，2021293_2022300）实测：默认模式在 corr>60 时与原版 GMTSAR **100% 逐点相等**、corr>50 时 99.7%；开启分裂后仅在可用点造成 ≤1 个亚像素步(1/interp)差异，对方位向噪声散布无显著影响，其大偏差只出现在 corr<30 的失相干点（会被 SNR 过滤）。
 
 3. **Bug #3 (亚像素峰值检测)**: 原 xcorr3 使用复数模值寻峰，xcorr_cc 改为使用实部，与原版 GMTSAR 行为一致。
 

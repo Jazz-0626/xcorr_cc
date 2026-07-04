@@ -37,10 +37,12 @@ set SNR     = 10
 set xsearch = 64
 set ysearch = 64
 set ri      = 2
+set PSNR    = 5
 if ($#argv >= 5) set SNR     = $5
 if ($#argv >= 6) set xsearch = $6
 if ($#argv >= 7) set ysearch = $7
 if ($#argv >= 8) set ri      = $8
+if ($#argv >= 9) set PSNR    = $9
 
 if (! -f freq_xcorr.dat) then
   echo "ERROR: freq_xcorr.dat not found in current directory"
@@ -69,16 +71,18 @@ echo " azi pixel size:  $azi_size m"
 echo " rng pixel size:  $rng_size m"
 echo " nx=$nx  ny=$ny"
 echo " SNR threshold:   $SNR"
+echo " peak_snr thr:    $PSNR (col 6; skipped for legacy 5-col files)"
 echo " xsearch=$xsearch  ysearch=$ysearch  ri=$ri"
 echo " Max allowed offset: |rng| < $max_rng px, |azi| < $max_azi px"
 echo "============================================"
 
 # ---- Step 1: Filter freq_xcorr.dat ----
+# peak_snr (col 6) rejects spurious/gross peaks; (NF < 6) keeps legacy 5-col files working.
 echo "Filtering ..."
 set nraw = `wc -l < freq_xcorr.dat`
 
 awk '{ \
-  if ($5 > '$SNR' && $2 > -'$max_rng' && $2 < '$max_rng' && $4 > -'$max_azi' && $4 < '$max_azi') \
+  if ($5 > '$SNR' && (NF < 6 || $6 > '$PSNR') && $2 > -'$max_rng' && $2 < '$max_rng' && $4 > -'$max_azi' && $4 < '$max_azi') \
     print $0 \
 }' freq_xcorr.dat > pot_filtered.dat
 

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -52,6 +53,23 @@ static const char *cufft_error_string(cufftResult code) {
         throw std::runtime_error(std::string(#call) + ": " + cufft_error_string(err__)); \
     } \
 } while (0)
+
+/* Software fallback for double-precision atomicAdd on pre-Pascal GPUs
+ * (compute capability < 6.0), where the hardware intrinsic is unavailable.
+ * On sm_60+ the built-in overload is used and this block is skipped, so it is
+ * zero-cost on modern GPUs. Verbatim from the CUDA C Programming Guide. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+__device__ double atomicAdd(double *address, double val) {
+    unsigned long long int *address_as_ull = (unsigned long long int *)address;
+    unsigned long long int old = *address_as_ull, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(address_as_ull, assumed,
+                        __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+}
+#endif
 
 int div_up(int value, int block) {
     return (value + block - 1) / block;
@@ -407,16 +425,21 @@ __global__ void freq_product_kernel(
     out[idx] = make_cuFloatComplex(sign * value.x, sign * value.y);
 }
 
-/* Bug #2 fix: properly split BOTH X and Y Nyquist frequencies during
- * FFT zero-padding.  The original kernel only split the X Nyquist,
- * causing ringing artifacts in the 2-D hi-res sub-pixel interpolation. */
+/* Nyquist handling during FFT zero-padding for sub-pixel interpolation, chosen
+ * at runtime via `split` (set from -nyquist_split; default 0):
+ *   split==0: bit-compatible with GMTSAR fft_arrange_interpolate() -- the
+ *     Nyquist bin is mapped only to the negative-frequency slot at full
+ *     amplitude (no split). Reproduces the reference implementation.
+ *   split==1: split the Nyquist bin symmetrically (0.5 to +N/2, 0.5 to -N/2),
+ *     keeping the interpolated correlation surface real/symmetric. */
 __global__ void pad_fft_kernel(
         const cufftComplex *in_fft,
         int height,
         int width,
         cufftComplex *out_fft,
         int out_height,
-        int out_width) {
+        int out_width,
+        int split) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -425,6 +448,16 @@ __global__ void pad_fft_kernel(
     }
 
     cufftComplex value = in_fft[y * width + x];
+
+    if (!split) {
+        /* GMTSAR-compatible: match fft_arrange_interpolate() -- no Nyquist split.
+         * Positive freqs keep their index; negative freqs (and the Nyquist bin,
+         * treated as the first negative freq) shift to the top of the spectrum. */
+        int oy = (y < height / 2) ? y : y + (out_height - height);
+        int ox = (x < width / 2)  ? x : x + (out_width  - width);
+        out_fft[oy * out_width + ox] = value;
+        return;
+    }
 
     /* Y Nyquist needs splitting only when we are actually expanding in Y */
     bool y_nyq = (y == height / 2) && (out_height > height);
@@ -556,6 +589,46 @@ __global__ void sum_two_arrays_kernel(
     if (tid == 0) {
         atomicAdd(&sums[0], sum_a[0]);
         atomicAdd(&sums[1], sum_b[0]);
+    }
+}
+
+/* Reduce one array to (sum, sum-of-squares) -> used for the correlation-surface
+ * peak-significance SNR = (peak - mean)/std that flags spurious (gross) peaks. */
+__global__ void sum_sumsq_kernel(
+        const float *x,
+        int count,
+        double *out) {
+    extern __shared__ double shared[];
+    double *s_sum = shared;
+    double *s_sq = shared + blockDim.x;
+
+    int tid = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tid;
+    int stride = blockDim.x * gridDim.x;
+
+    double local_sum = 0.0;
+    double local_sq = 0.0;
+    for (int i = idx; i < count; i += stride) {
+        double v = static_cast<double>(x[i]);
+        local_sum += v;
+        local_sq += v * v;
+    }
+
+    s_sum[tid] = local_sum;
+    s_sq[tid] = local_sq;
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (tid < offset) {
+            s_sum[tid] += s_sum[tid + offset];
+            s_sq[tid] += s_sq[tid + offset];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        atomicAdd(&out[0], s_sum[0]);
+        atomicAdd(&out[1], s_sq[0]);
     }
 }
 
@@ -739,6 +812,7 @@ void dft_interpolate(
         int width,
         int scale_h,
         int scale_w,
+        int split,
         CufftPlan2D &input_plan,
         CufftPlan2D &output_plan,
         DeviceBuffer<cufftComplex> &fft_input,
@@ -756,7 +830,7 @@ void dft_interpolate(
 
     dim3 block(16, 16);
     dim3 grid(div_up(width, block.x), div_up(height, block.y));
-    pad_fft_kernel<<<grid, block>>>(fft_input.get(), height, width, fft_padded.get(), out_height, out_width);
+    pad_fft_kernel<<<grid, block>>>(fft_input.get(), height, width, fft_padded.get(), out_height, out_width, split);
     CUDA_CHECK(cudaGetLastError());
 
     CUFFT_CHECK(cufftExecC2C(output_plan.handle, fft_padded.get(), output.get(), CUFFT_INVERSE));
@@ -1215,6 +1289,129 @@ void check_resource_limits(const ResourceEstimate &estimate) {
     }
 }
 
+/* Read a scalar field from a GMTSAR PRM file (whole-token match so that e.g.
+ * "SC_height" does not accidentally match "SC_height_start"). */
+static double prm_read_double(const std::string &path, const std::string &key, double defval) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t p = line.find(key);
+        while (p != std::string::npos) {
+            bool left_ok = (p == 0) || std::isspace(static_cast<unsigned char>(line[p - 1]));
+            size_t after = p + key.size();
+            char c = (after < line.size()) ? line[after] : ' ';
+            bool right_ok = std::isspace(static_cast<unsigned char>(c)) || c == '=';
+            if (left_ok && right_ok) {
+                size_t eq = line.find('=', after);
+                if (eq != std::string::npos) {
+                    return std::atof(line.c_str() + eq + 1);
+                }
+            }
+            p = line.find(key, p + 1);
+        }
+    }
+    return defval;
+}
+
+/* Integrated post-processing: filter freq_xcorr.dat (correlation + peak-SNR +
+ * search-boundary), convert pixel offsets to metres, grid, and geocode via
+ * proj_ra2ll.csh.  Runs automatically when a trans.dat exists in the current
+ * directory, so no manual pot_geocode.csh step is required. */
+static void run_postprocess(const st_xcorr &xc, const char *master_prm,
+                            const std::vector<int> &xpos, const std::vector<int> &ypos) {
+    if (!xc.do_geocode) return;
+    if (!std::ifstream("trans.dat").good()) return;   /* no trans.dat -> silently skip */
+    if (xpos.empty() || ypos.empty()) return;
+
+    double PRF = prm_read_double(master_prm, "PRF", 0.0);
+    double SC_vel = prm_read_double(master_prm, "SC_vel", 0.0);
+    double ER = prm_read_double(master_prm, "earth_radius", 0.0);
+    double SH = prm_read_double(master_prm, "SC_height", 0.0);
+    double RSR = prm_read_double(master_prm, "rng_samp_rate", 0.0);
+    if (PRF <= 0.0 || SC_vel <= 0.0 || ER <= 0.0 || RSR <= 0.0) {
+        std::fprintf(stderr, "xcorr3: could not read pixel sizes from %s; skipping auto-geocode\n", master_prm);
+        return;
+    }
+    double ground_vel = SC_vel / std::sqrt(1.0 + SH / ER);
+    double azi_size = ground_vel / PRF;
+    double rng_size = 299792458.0 / RSR / 2.0;
+
+    double max_rng = static_cast<double>(xc.xsearch) / std::max(1, xc.ri) - 2.0;
+    double max_azi = static_cast<double>(xc.ysearch) - 2.0;
+
+    std::ifstream fin("freq_xcorr.dat");
+    std::ofstream fa("pot_azi.xyz"), fr("pot_rng.xyz");
+    std::string line;
+    long ntot = 0, npass = 0;
+    double xp, xo, yp, yo, cc, ps;
+    while (std::getline(fin, line)) {
+        if (std::sscanf(line.c_str(), "%lf %lf %lf %lf %lf %lf", &xp, &xo, &yp, &yo, &cc, &ps) == 6) {
+            ntot++;
+            if (cc > xc.snr_thr && ps > xc.psnr_thr &&
+                xo > -max_rng && xo < max_rng && yo > -max_azi && yo < max_azi) {
+                long ix = std::lround(xp), iy = std::lround(yp);
+                fa << ix << " " << iy << " " << (yo * azi_size) << "\n";
+                fr << ix << " " << iy << " " << (-xo * rng_size) << "\n";
+                npass++;
+            }
+        }
+    }
+    fin.close(); fa.close(); fr.close();
+    if (npass == 0) {
+        std::fprintf(stderr, "xcorr3: 0 points passed the auto-geocode filter (corr>%d, peak_snr>%d); skipping\n",
+                     xc.snr_thr, xc.psnr_thr);
+        return;
+    }
+
+    int xmin = xpos.front(), xmax = xpos.back();
+    int ymin = ypos.front(), ymax = ypos.back();
+    double xinc = (xc.nxl > 1) ? static_cast<double>(xmax - xmin) / (xc.nxl - 1) : 1.0;
+    double yinc = (xc.nyl > 1) ? static_cast<double>(ymax - ymin) / (xc.nyl - 1) : 1.0;
+
+    char cmd[4096];
+    const char *comp[2] = {"azi", "rng"};
+    for (int k = 0; k < 2; ++k) {
+        if (xc.do_blockmedian) {
+            /* blockmedian consolidation + 3x3 median despeckle (removes residual
+             * gross-outlier spikes and lightly smooths, edge-preserving). */
+            std::snprintf(cmd, sizeof(cmd),
+                "gmt blockmedian pot_%s.xyz -R%d/%d/%d/%d -I%.10g/%.10g 2>/dev/null | "
+                "gmt xyz2grd -R%d/%d/%d/%d -I%.10g/%.10g -G%s_raw.grd 2>/dev/null && "
+                "gmt grdfilter %s_raw.grd -Fm3 -Dp -Nr -G%s_offset.grd 2>/dev/null",
+                comp[k], xmin, xmax, ymin, ymax, xinc, yinc,
+                xmin, xmax, ymin, ymax, xinc, yinc, comp[k], comp[k], comp[k]);
+        } else {
+            /* raw grid, no median processing -> leave despeckling to the user */
+            std::snprintf(cmd, sizeof(cmd),
+                "gmt xyz2grd pot_%s.xyz -R%d/%d/%d/%d -I%.10g/%.10g -G%s_offset.grd 2>/dev/null",
+                comp[k], xmin, xmax, ymin, ymax, xinc, yinc, comp[k]);
+        }
+        if (system(cmd) != 0) {
+            std::fprintf(stderr, "xcorr3: gmt gridding failed for %s; is GMT in PATH?\n", comp[k]);
+            return;
+        }
+    }
+    if (xc.do_blockmedian) { std::remove("azi_raw.grd"); std::remove("rng_raw.grd"); }
+
+    int gc = 0;
+    for (int k = 0; k < 2; ++k) {
+        std::snprintf(cmd, sizeof(cmd),
+            "proj_ra2ll.csh trans.dat %s_offset.grd %s_offset_ll.grd >/dev/null 2>&1",
+            comp[k], comp[k]);
+        gc |= system(cmd);
+    }
+
+    std::remove("pot_azi.xyz"); std::remove("pot_rng.xyz");
+    std::remove("rap"); std::remove("llp"); std::remove("llpb");
+
+    std::fprintf(stderr,
+        "xcorr3: auto-geocode done: %ld/%ld pts kept (corr>%d, peak_snr>%d, |off| in window), grid=%s -> "
+        "azi_offset_ll.grd rng_offset_ll.grd%s\n",
+        npass, ntot, xc.snr_thr, xc.psnr_thr,
+        xc.do_blockmedian ? "blockmedian+median" : "raw",
+        gc ? "  [WARNING: proj_ra2ll.csh error - check GMTSAR/trans.dat]" : "");
+}
+
 int main(int argc, char **argv) {
     try {
         st_xcorr_args args;
@@ -1302,12 +1499,12 @@ int main(int argc, char **argv) {
                 CUDA_CHECK(cudaGetLastError());
 
                 if (xcorr.ri > 1) {
-                    dft_interpolate(workspace.c1, ny_win, nx_win, 1, xcorr.ri,
+                    dft_interpolate(workspace.c1, ny_win, nx_win, 1, xcorr.ri, xcorr.nyquist_split,
                                     corr_plan, *range_out_plan,
                                     workspace.range_fft_input, workspace.range_fft_padded, workspace.range_output);
                     crop_center_columns(workspace.range_output, workspace.range_interp_width, nx_win, ny_win, workspace.c1);
     
-                    dft_interpolate(workspace.c2, ny_win, nx_win, 1, xcorr.ri,
+                    dft_interpolate(workspace.c2, ny_win, nx_win, 1, xcorr.ri, xcorr.nyquist_split,
                                     corr_plan, *range_out_plan,
                                     workspace.range_fft_input, workspace.range_fft_padded, workspace.range_output);
                     crop_center_columns(workspace.range_output, workspace.range_interp_width, nx_win, ny_win, workspace.c2);
@@ -1360,6 +1557,26 @@ int main(int argc, char **argv) {
                     nx_win, xsearch, ysearch, nx_corr, ny_corr,
                     peak_x, peak_y, workspace.metrics);
 
+                /* Peak-significance SNR (scheme #1): z-score of the correlation
+                 * peak above the surface background = (cmax - mean)/std.  A
+                 * sharp, unique peak scores high; a spurious peak lost among
+                 * comparable side-lobes scores low, letting downstream filtering
+                 * discard gross mismatches that the plain correlation value keeps.
+                 * Scale-invariant (cmax/mean/std share the FFT scale factor). */
+                workspace.sums.zero();
+                sum_sumsq_kernel<<<std::min(div_up(workspace.corr_count, block1d), 256), block1d,
+                                   static_cast<size_t>(block1d) * 2 * sizeof(double)>>>(
+                    workspace.corr.get(), workspace.corr_count, workspace.sums.get());
+                CUDA_CHECK(cudaGetLastError());
+                double corr_stats[2] = {0.0, 0.0};
+                workspace.sums.copy_to_host(corr_stats, 2);
+                double cave = corr_stats[0] / workspace.corr_count;
+                double cvar = corr_stats[1] / workspace.corr_count - cave * cave;
+                double cstd = cvar > 0.0 ? std::sqrt(cvar) : 0.0;
+                float peak_snr = (cstd > 0.0)
+                    ? static_cast<float>((static_cast<double>(cmax) - cave) / cstd)
+                    : 0.0f;
+
                 float xfrac = 0.0f;
                 float yfrac = 0.0f;
 
@@ -1394,7 +1611,7 @@ int main(int argc, char **argv) {
                         workspace.corr2_real.get(), workspace.corr2_complex.get(), workspace.hi_small_count);
                     CUDA_CHECK(cudaGetLastError());
 
-                    dft_interpolate(workspace.corr2_complex, ny_corr2, nx_corr2, factor, factor,
+                    dft_interpolate(workspace.corr2_complex, ny_corr2, nx_corr2, factor, factor, xcorr.nyquist_split,
                                     *hi_in_plan, *hi_out_plan,
                                     workspace.hi_fft_input, workspace.hi_fft_padded, workspace.hi_corr_complex);
                     /* Bug #4 fix: use real part for peak finding, matching
@@ -1418,10 +1635,11 @@ int main(int argc, char **argv) {
                 /* Bug #1 fix (output): match original truncation of astretcha to int */
                 float xoff = xcorr.x_offset - ((peak_x + xfrac) / xcorr.ri);
                 float yoff = xcorr.y_offset - (peak_y + yfrac) + static_cast<float>(static_cast<int>(loc_y * xcorr.astretcha));
-                std::fprintf(fout, " %d %6.3lf %d %6.3lf %6.2lf \n",
+                std::fprintf(fout, " %d %6.3lf %d %6.3lf %6.2lf %6.2lf \n",
                              loc_x, static_cast<double>(xoff),
                              loc_y, static_cast<double>(yoff),
-                             static_cast<double>(max_corr));
+                             static_cast<double>(max_corr),
+                             static_cast<double>(peak_snr));
 
                 processed_patches++;
                 if (processed_patches == total_patches || processed_patches % 64 == 0) {
@@ -1435,6 +1653,10 @@ int main(int argc, char **argv) {
         }
 
         std::fclose(fout);
+
+        /* Integrated post-processing: auto-filter + geocode if trans.dat present. */
+        run_postprocess(xcorr, args.m_prm, sampling.x.positions, sampling.y.positions);
+
         fmaster.close();
         fslave.close();
         free(xcorr.m_path);

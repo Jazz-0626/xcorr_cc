@@ -22,8 +22,15 @@ CUDA_ARCH ?= $(shell $(CUDA_NVCC) detect_arch.cu -o /dev/null --run 2>/dev/null 
                nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | \
                head -1 | sed 's/\.//' | sed 's/^/sm_/' || echo sm_70)
 
+# Local workaround for CUDA <= 11.5 nvcc (cudafe++) failing to parse gcc-11's
+# libstdc++ <functional> ("std_function.h: parameter packs not expanded").
+# If ./cuda11_gcc11_fix/bits/std_function.h exists, prepend that dir so the
+# patched header is found before the system one. Harmless on newer toolchains.
+GCC11_FIX_DIR := $(wildcard $(CURDIR)/cuda11_gcc11_fix)
+NVCC_EXTRA_INC ?= $(if $(GCC11_FIX_DIR),-I$(GCC11_FIX_DIR),)
+
 CFLAGS += -O3 -std=gnu99 -I. $(GLIB_CFLAGS)
-NVCCFLAGS += -O3 -std=c++14 -arch=$(CUDA_ARCH) -I. -I$(CUDA_INC) $(GLIB_CFLAGS)
+NVCCFLAGS += -O3 -std=c++14 -arch=$(CUDA_ARCH) $(NVCC_EXTRA_INC) -I. -I$(CUDA_INC) $(GLIB_CFLAGS)
 LDLIBS_CUDA += $(GLIB_LIBS) -L$(CUDA_LIB) $(CUFFT_LIB) $(CUDART_LIB) -Xlinker -rpath -Xlinker $(CUDA_RPATH)
 
 all: xcorr_cc
@@ -47,6 +54,7 @@ print-config:
 	@echo "CUDA_INC   = $(CUDA_INC)"
 	@echo "CUDA_LIB   = $(CUDA_LIB)"
 	@echo "CUDA_ARCH  = $(CUDA_ARCH)"
+	@echo "NVCC_EXTRA_INC = $(NVCC_EXTRA_INC)"
 
 clean:
 	rm -f *.o xcorr_cc

@@ -71,6 +71,19 @@ void apply_args(const struct st_xcorr_args *args, struct st_xcorr *xc) {
 
     xc->n2x = xc->n2y = 8;
 
+    /* Nyquist handling in FFT sub-pixel interpolation.
+     * Default 0 = GMTSAR-compatible (fft_arrange_interpolate, no split) so
+     * results reproduce the reference xcorr; -nyquist_split enables the
+     * symmetric split. */
+    xc->nyquist_split = args->nyquist_split ? 1 : 0;
+
+    /* Integrated post-processing / geocoding (auto if trans.dat present).
+     * snr/psnr default to -1 (unset) -> use 10/5; an explicit 0 disables that filter. */
+    xc->snr_thr = args->snr >= 0 ? args->snr : 10;
+    xc->psnr_thr = args->psnr >= 0 ? args->psnr : 5;
+    xc->do_geocode = args->no_geocode ? 0 : 1;
+    xc->do_blockmedian = args->no_blockmedian ? 0 : 1;
+
     prm_close(&m_prm);
     prm_close(&s_prm);
 }
@@ -87,28 +100,41 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
         OPT_NOINTERP = -20,
         OPT_NORANGE = -30,
         OPT_DEVICE = -40,
+        OPT_NYQUIST_SPLIT = -50,
+        OPT_NO_GEOCODE = -60,
+        OPT_NO_BLOCKMEDIAN = -70,
+        OPT_SNR = 70,
+        OPT_PSNR = 80,
         OPT_HELP = -100,
     };
 
     static const char *help = \
-        "xcorr [GMT5SAR] - Compute 2-D cross-correlation of two images\n\n\n"
-        "Usage: xcorr master.PRM slave.PRM [-nx n] [-ny n] [-xsearch xs] [-ysearch ys]\n"
-        "master.PRM             PRM file for reference image\n"
-        "slave.PRM              PRM file of secondary image\n"
-        "-noshift               ignore ashift and rshift in prm file (set to 0)\n"
-        "-nx  nx                number of locations in x (range) direction (int)\n"
-        "-ny  ny                number of locations in y (azimuth) direction (int)\n"
-        "-nointerp              do not interpolate correlation function\n"
-        "-range_interp ri       interpolate range by ri (power of two) [default: 2]\n"
-        "-norange               do not range interpolate \n"
-        "-xsearch xs            search window size in x (range) direction (int power of 2 [32 64 128 256])\n"
-        "-ysearch ys            search window size in y (azimuth) direction (int power of 2 [32 64 128 256])\n"
-        "-interp  factor        interpolate correlation function by factor (int) [default, 16]\n"
-        "-af [cuda|opencl|cpu]  ArrayFire accelerate backend \n"
-        "output: \n freq_xcorr.dat (default) \n time_xcorr.dat (if -time option))\n"
-        "\nuse fitoffset.csh to convert output to PRM format\n"
-        "\nExample:\n"
-        "xcorr IMG-HH-ALPSRP075880660-H1.0__A.PRM IMG-HH-ALPSRP129560660-H1.0__A.PRM -nx 20 -ny 50 \n";
+        "xcorr_cc - CUDA 加速的二维振幅互相关 / 像素偏移追踪 (POT)\n\n"
+        "用法: xcorr_cc 主影像.PRM 辅影像.PRM [选项...]\n"
+        "  主影像.PRM / 辅影像.PRM   已配准的 GMTSAR SLC 参数文件 (主=参考, 辅=搜索)\n"
+        "\n"
+        "采样与搜索:\n"
+        "  -nx  n                距离向(x)采样点数\n"
+        "  -ny  n                方位向(y)采样点数        (总计算量 = nx*ny)\n"
+        "  -xsearch xs           距离向搜索半径, 2的幂[32/64/128/256], 默认 64\n"
+        "  -ysearch ys           方位向搜索半径, 2的幂, 默认 64\n"
+        "  -noshift              忽略 PRM 的 rshift/ashift(置0); 已配准影像测残余形变时用\n"
+        "插值:\n"
+        "  -range_interp ri      距离向 FFT 插值倍数(2的幂), 默认 2;  -norange 关闭\n"
+        "  -interp factor        相关面亚像素插值倍数, 默认 16;      -nointerp 关闭\n"
+        "  -nyquist_split        亚像素插值对称拆分 Nyquist(默认关 = 与原版 GMTSAR 逐点一致)\n"
+        "抗异常值 + 自动后处理 (当前目录存在 trans.dat 时自动地理编码):\n"
+        "  -snr  n               自动地理编码的相关阈值, 默认 10   (0 = 不按相关过滤)\n"
+        "  -psnr n               峰显著性阈值, 剔除杂峰/极大异常值, 默认 5  (0 = 不过滤)\n"
+        "  -no_blockmedian       网格化用原始 xyz2grd(保留逐点值), 而非默认 blockmedian + 3x3 中值去毛刺\n"
+        "  -no_geocode           完全手动: 只输出 freq_xcorr.dat, 不自动网格化/地理编码\n"
+        "\n"
+        "输出:\n"
+        "  freq_xcorr.dat   6 列: x_像素  距离偏移  y_像素  方位偏移  相关(0-100)  peak_snr(峰显著性)\n"
+        "  azi_offset_ll.grd / rng_offset_ll.grd   (若当前目录有 trans.dat 则自动生成; 地理坐标, 单位 m)\n"
+        "\n"
+        "示例:\n"
+        "  xcorr_cc master.PRM aligned.PRM -nx 100 -ny 200 -xsearch 64 -ysearch 64 -noshift -psnr 6\n";
 
     static struct option long_options[] = {
         { "noshift", no_argument, NULL, OPT_NO_SHIFT },
@@ -121,6 +147,11 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
         { "ysearch", required_argument, NULL, OPT_YSEARCH },
         { "interp", required_argument, NULL, OPT_INTERP },
         { "af", required_argument, NULL, OPT_DEVICE },
+        { "nyquist_split", no_argument, NULL, OPT_NYQUIST_SPLIT },
+        { "snr", required_argument, NULL, OPT_SNR },
+        { "psnr", required_argument, NULL, OPT_PSNR },
+        { "no_geocode", no_argument, NULL, OPT_NO_GEOCODE },
+        { "no_blockmedian", no_argument, NULL, OPT_NO_BLOCKMEDIAN },
         { "help", no_argument, NULL, OPT_HELP },
         { 0, 0, 0, 0 },
     };
@@ -131,6 +162,8 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
     }
 
     memset(xa, 0, sizeof(struct st_xcorr_args));
+    xa->snr = -1;   /* -1 = unset (apply default); 0 = disable that filter */
+    xa->psnr = -1;
 
     while (1) {
         int opt, long_index, int_arg;
@@ -187,6 +220,21 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
             case OPT_NORANGE:
                 xa->norange = true;
                 break;
+            case OPT_NYQUIST_SPLIT:
+                xa->nyquist_split = true;
+                break;
+            case OPT_SNR:
+                xa->snr = int_arg;
+                break;
+            case OPT_PSNR:
+                xa->psnr = int_arg;
+                break;
+            case OPT_NO_GEOCODE:
+                xa->no_geocode = true;
+                break;
+            case OPT_NO_BLOCKMEDIAN:
+                xa->no_blockmedian = true;
+                break;
             case OPT_HELP:
                 fputs(help, stdout);
                 exit(0);
@@ -198,14 +246,16 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
     if (optind < argc)
         xa->m_prm = argv[optind++];
     else {
-        fprintf(stderr, "PRM file of master not specified\n");
+        fprintf(stderr, "错误: 未指定主影像 PRM 文件。\n\n");
+        fputs(help, stderr);
         exit(-1);
     }
 
     if (optind < argc)
         xa->s_prm = argv[optind++];
     else {
-        fprintf(stderr, "PRM file of slave not specified\n");
+        fprintf(stderr, "错误: 未指定辅影像 PRM 文件。\n\n");
+        fputs(help, stderr);
         exit(-1);
     }
 }

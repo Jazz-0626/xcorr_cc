@@ -13,6 +13,11 @@ struct st_xcorr {
     int ri;
     int interp_factor;
     int n2x, n2y;  // high-res correlation window
+    int nyquist_split;  // 0 = GMTSAR-compatible (no Nyquist split, default), 1 = split
+    int snr_thr;        // correlation threshold for the integrated geocoding filter
+    int psnr_thr;       // peak-significance SNR threshold for the integrated geocoding filter
+    int do_geocode;     // 1 = auto post-process + geocode when trans.dat is present
+    int do_blockmedian; // 1 = blockmedian + median despeckle grid; 0 = raw xyz2grd (manual-friendly)
 
     char *m_path;
     char *s_path;
@@ -37,6 +42,11 @@ struct st_xcorr_args {
     bool noshift;
     bool nointerp;
     bool norange;
+    bool nyquist_split;
+    int snr;            // -snr  : correlation threshold for integrated geocoding (default 10)
+    int psnr;           // -psnr : peak-significance SNR threshold (default 5)
+    bool no_geocode;    // -no_geocode : skip the auto geocoding even if trans.dat exists (fully manual)
+    bool no_blockmedian;// -no_blockmedian : grid with raw xyz2grd instead of blockmedian+median despeckle
 
     enum enum_xcorr_af_device device;
 };
