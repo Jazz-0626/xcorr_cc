@@ -4,6 +4,23 @@ xcorr_cc 是基于原生 CUDA 的 GMTSAR `xcorr` 模块加速实现，用于计�
 
 > **致谢 / Attribution.** 本项目是在 CUI Hao (cuihao.leo) 的 MIT 项目 **"Parallel xcorr programs for GMTSAR"**（提供 `xcorr2` 多线程版与 `xcorr2_cl` OpenCL 版）基础上的 **CUDA/cuFFT 重写衍生版**：参数解析与 PRM 读取等辅助代码（`xcorr2_args.c/.h`、`prm_helper.c`）直接沿用其实现，核心算法源自 Scripps **GMTSAR** 的 `xcorr` 模块（D. Sandwell 等）。`xcorr_cc.cu` 的 CUDA 核函数实现与 `pot_*.csh` 脚本为本仓库新增。沿用上游 MIT 许可（见 `LICENSE`，版权归原作者）。
 
+## 更新记录
+
+### 2026-07-16 — 可安全替换 GMTSAR align 步骤的 xcorr（行为收敛 + 预检修复）
+
+- **集成地理编码改为显式开启**：新增 `-geocode` 选项；默认只输出 `freq_xcorr.dat`，不再因当前
+  目录恰好存在 `trans.dat` 而自动网格化/地理编码（此前在 align 等场景是意外副作用）。指定
+  `-geocode` 但缺 `trans.dat` 时给出显式警告。旧的 `-no_geocode` 保留兼容（等价于默认行为）。
+- **内存预检改用 MemAvailable**：预检由 `_SC_AVPHYS_PAGES`（≈MemFree）改为优先读
+  `/proc/meminfo` 的 `MemAvailable`（计入可回收 page cache），修复 cache 占满时误报
+  "pinned host memory 不足"拒跑的问题；读不到 /proc 时回退 sysconf，预算仍取可用量的 60%。
+- **align 替换验证（S1 IW2 真实数据，25024×12188 SLC 对，与原版 xcorr 双轨逐层对比）**：
+  同参数（128/128 与 64/64 两组）偏移量 ~99% 逐位相等（分歧点均为低相关杂点或 TOPS burst
+  边界歧义峰）；`fitoffset.csh` 六参数差 ≤6e-6 像素；`resamp` 后 SLC 最大差 3 DN（差值 RMS
+  为信号的 0.064%）；下游干涉图相位差 RMS 0.0005 rad（≈0.002 mm LOS）。耗时 317/368 s（CPU）
+  vs 3.2/3.1 s（RTX 2070 SUPER），**加速 101–118 倍**。可在 `p2p_processing.csh`/`align.csh`
+  等处直接同参替换 `xcorr`。本次改动重编译后回归：同参输出与改动前逐字节一致。
+
 ## 依赖与部署
 
 | 依赖 | 用途 | 本仓库验证环境 |
@@ -53,15 +70,16 @@ xcorr_cc master.PRM aligned.PRM [options]
 - `correlation`: 归一化互相关系数（0-100），越高表示匹配越可靠
 - `peak_snr`: **相关面峰显著性** = (峰值 − 面均值)/面标准差。尖锐唯一峰得分高；混在众多旁瓣里的杂峰得分低。**用于剔除极大异常值（gross outlier）**——很多杂峰的 `correlation` 中等能过阈值，但 `peak_snr` 很低。经验：正常点中位 ~9，杂峰点中位 ~5；`peak_snr > 5~6` 可去除约 90–97% 的杂峰，仅损失少量好点。
 
-### 异常值抑制 + 一键地理编码（集成后处理）
+### 异常值抑制 + 一键地理编码（集成后处理，`-geocode` 显式开启）
 
-`xcorr_cc` 算完 `freq_xcorr.dat` 后，**若当前目录存在 `trans.dat` 会自动**：按 `correlation`、`peak_snr`、搜索边界过滤 → 转米 → `blockmedian`/`xyz2grd` 网格化 → `proj_ra2ll.csh` 地理编码，直接产出 `azi_offset_ll.grd` / `rng_offset_ll.grd`，无需再手动跑 `pot_geocode.csh`（需 GMT + GMTSAR 在 PATH）。
+加 `-geocode` 且当前目录存在 `trans.dat` 时，`xcorr_cc` 算完 `freq_xcorr.dat` 后会接着：按 `correlation`、`peak_snr`、搜索边界过滤 → 转米 → `blockmedian`/`xyz2grd` 网格化 → `proj_ra2ll.csh` 地理编码，直接产出 `azi_offset_ll.grd` / `rng_offset_ll.grd`，无需再手动跑 `pot_geocode.csh`（需 GMT + GMTSAR 在 PATH）。**默认不做地理编码**（2026-07 起改为 opt-in，避免在 align 等场景因目录里恰有 `trans.dat` 而触发副作用），旧的 `-no_geocode` 保留兼容。
 
 | 选项 | 说明 |
 |------|------|
+| `-geocode` | **开启**集成后处理/地理编码（需 `trans.dat`；默认关闭） |
 | `-snr n` | 地理编码过滤的相关阈值（默认 10；`0` = 不按相关过滤） |
 | `-psnr n` | 峰显著性阈值，剔除杂峰（默认 5；`0` = 不按 peak_snr 过滤） |
-| `-no_geocode` | 即使有 `trans.dat` 也**完全手动**：只出 `freq_xcorr.dat`，网格化/地理编码全交给用户 |
+| `-no_geocode` | 兼容旧脚本保留；现在默认即不做地理编码 |
 | `-no_blockmedian` | 网格化用**原始 `xyz2grd`**（保留全部点、不去毛刺），而非默认的 `blockmedian` + 3×3 中值去毛刺 |
 
 > **blockmedian 去毛刺（默认开，`-no_blockmedian` 关）**：`blockmedian` 网格化后接 `gmt grdfilter -Fm3 -Dp -Nr` 3×3 中值滤波，**保覆盖去尖峰**——实测方位向残余尖峰(|z|>50m) 22→5、场 std 25.7→4.2m，椒盐噪声消除、相干斑块显露；`-Nr` 保持有效点数不变。要保留原始逐点值自行处理则加 `-no_blockmedian`。

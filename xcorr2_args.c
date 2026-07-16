@@ -81,8 +81,18 @@ void apply_args(const struct st_xcorr_args *args, struct st_xcorr *xc) {
      * snr/psnr default to -1 (unset) -> use 10/5; an explicit 0 disables that filter. */
     xc->snr_thr = args->snr >= 0 ? args->snr : 10;
     xc->psnr_thr = args->psnr >= 0 ? args->psnr : 5;
-    xc->do_geocode = args->no_geocode ? 0 : 1;
+    /* Geocoding is opt-in (-geocode) so that a stray trans.dat cannot trigger
+     * side effects when xcorr_cc stands in for xcorr inside align scripts.
+     * -no_geocode is kept for backward compatibility and still forces it off. */
+    xc->do_geocode = (args->geocode && !args->no_geocode) ? 1 : 0;
     xc->do_blockmedian = args->no_blockmedian ? 0 : 1;
+
+    /* GPU throttle: rest briefly every batch of patches so a single GPU that
+     * also drives the display stays responsive and gets thermal/power headroom.
+     * Defaults leave a small headroom (~a few % throughput cost). Disable with
+     * -throttle 0 when the display runs on another GPU (e.g. the iGPU). */
+    xc->throttle_ms = args->throttle_ms >= 0 ? args->throttle_ms : 2;
+    xc->throttle_every = args->throttle_every > 0 ? args->throttle_every : 64;
 
     prm_close(&m_prm);
     prm_close(&s_prm);
@@ -103,8 +113,11 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
         OPT_NYQUIST_SPLIT = -50,
         OPT_NO_GEOCODE = -60,
         OPT_NO_BLOCKMEDIAN = -70,
+        OPT_GEOCODE = -80,
         OPT_SNR = 70,
         OPT_PSNR = 80,
+        OPT_THROTTLE = 90,
+        OPT_THROTTLE_EVERY = 100,
         OPT_HELP = -100,
     };
 
@@ -123,15 +136,19 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
         "  -range_interp ri      距离向 FFT 插值倍数(2的幂), 默认 2;  -norange 关闭\n"
         "  -interp factor        相关面亚像素插值倍数, 默认 16;      -nointerp 关闭\n"
         "  -nyquist_split        亚像素插值对称拆分 Nyquist(默认关 = 与原版 GMTSAR 逐点一致)\n"
-        "抗异常值 + 自动后处理 (当前目录存在 trans.dat 时自动地理编码):\n"
-        "  -snr  n               自动地理编码的相关阈值, 默认 10   (0 = 不按相关过滤)\n"
+        "抗异常值 + 集成后处理 (默认关闭, 需显式开启):\n"
+        "  -geocode              开启集成后处理: 过滤/网格化/地理编码 (需当前目录有 trans.dat)\n"
+        "  -snr  n               地理编码的相关阈值, 默认 10   (0 = 不按相关过滤)\n"
         "  -psnr n               峰显著性阈值, 剔除杂峰/极大异常值, 默认 5  (0 = 不过滤)\n"
         "  -no_blockmedian       网格化用原始 xyz2grd(保留逐点值), 而非默认 blockmedian + 3x3 中值去毛刺\n"
-        "  -no_geocode           完全手动: 只输出 freq_xcorr.dat, 不自动网格化/地理编码\n"
+        "  -no_geocode           兼容旧脚本保留; 现在默认即不做地理编码\n"
+        "GPU 负载冗余 (单卡既算又显时防止桌面卡死 + 留散热/供电余量):\n"
+        "  -throttle ms          每算一批点让 GPU 歇 ms 毫秒, 默认 2 (0 = 跑满速, 显示器接核显时用)\n"
+        "  -throttle_every n     每 n 个采样点休息一次, 默认 64 (n 越小越跟手但越慢)\n"
         "\n"
         "输出:\n"
         "  freq_xcorr.dat   6 列: x_像素  距离偏移  y_像素  方位偏移  相关(0-100)  peak_snr(峰显著性)\n"
-        "  azi_offset_ll.grd / rng_offset_ll.grd   (若当前目录有 trans.dat 则自动生成; 地理坐标, 单位 m)\n"
+        "  azi_offset_ll.grd / rng_offset_ll.grd   (仅 -geocode 且当前目录有 trans.dat 时生成; 地理坐标, 单位 m)\n"
         "\n"
         "示例:\n"
         "  xcorr_cc master.PRM aligned.PRM -nx 100 -ny 200 -xsearch 64 -ysearch 64 -noshift -psnr 6\n";
@@ -150,6 +167,9 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
         { "nyquist_split", no_argument, NULL, OPT_NYQUIST_SPLIT },
         { "snr", required_argument, NULL, OPT_SNR },
         { "psnr", required_argument, NULL, OPT_PSNR },
+        { "throttle", required_argument, NULL, OPT_THROTTLE },
+        { "throttle_every", required_argument, NULL, OPT_THROTTLE_EVERY },
+        { "geocode", no_argument, NULL, OPT_GEOCODE },
         { "no_geocode", no_argument, NULL, OPT_NO_GEOCODE },
         { "no_blockmedian", no_argument, NULL, OPT_NO_BLOCKMEDIAN },
         { "help", no_argument, NULL, OPT_HELP },
@@ -164,6 +184,8 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
     memset(xa, 0, sizeof(struct st_xcorr_args));
     xa->snr = -1;   /* -1 = unset (apply default); 0 = disable that filter */
     xa->psnr = -1;
+    xa->throttle_ms = -1;    /* -1 = unset -> default 2ms; 0 = full speed */
+    xa->throttle_every = -1; /* -1 = unset -> default 64 */
 
     while (1) {
         int opt, long_index, int_arg;
@@ -228,6 +250,15 @@ void parse_opts(struct st_xcorr_args *xa, int argc, char **argv) {
                 break;
             case OPT_PSNR:
                 xa->psnr = int_arg;
+                break;
+            case OPT_THROTTLE:
+                xa->throttle_ms = int_arg;
+                break;
+            case OPT_THROTTLE_EVERY:
+                xa->throttle_every = int_arg;
+                break;
+            case OPT_GEOCODE:
+                xa->geocode = true;
                 break;
             case OPT_NO_GEOCODE:
                 xa->no_geocode = true;

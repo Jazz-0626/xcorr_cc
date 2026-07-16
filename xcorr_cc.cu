@@ -1250,6 +1250,26 @@ void validate_runtime_configuration(const st_xcorr &xcorr, const SamplingGrid &s
     }
 }
 
+/* Host memory available for new allocations.  Prefer MemAvailable from
+ * /proc/meminfo: it counts reclaimable page cache, which the kernel frees on
+ * demand.  Bare _SC_AVPHYS_PAGES (~MemFree) rejects runs on machines whose
+ * cache is warm (e.g. right after copying the input SLCs) even though the
+ * allocation would succeed.  Fall back to sysconf when /proc is unreadable. */
+static uint64_t host_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string key, unit;
+    uint64_t kb = 0;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:")
+            return kb * 1024ULL;
+    }
+    const long host_pages = sysconf(_SC_AVPHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (host_pages > 0 && page_size > 0)
+        return static_cast<uint64_t>(host_pages) * static_cast<uint64_t>(page_size);
+    return 0;
+}
+
 void check_resource_limits(const ResourceEstimate &estimate) {
     size_t gpu_free = 0;
     size_t gpu_total = 0;
@@ -1264,15 +1284,13 @@ void check_resource_limits(const ResourceEstimate &estimate) {
             ". Reduce xsearch/ysearch/interp settings or free GPU memory.");
     }
 
-    const long host_pages = sysconf(_SC_AVPHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGE_SIZE);
-    if (host_pages > 0 && page_size > 0) {
-        const uint64_t host_available = static_cast<uint64_t>(host_pages) * static_cast<uint64_t>(page_size);
+    const uint64_t host_available = host_available_bytes();
+    if (host_available > 0) {
         const uint64_t safe_host_budget = host_available * 60ULL / 100ULL;
         if (estimate.host_pinned_bytes > safe_host_budget) {
             throw std::runtime_error(
                 "Estimated pinned host memory requirement " + format_bytes(estimate.host_pinned_bytes) +
-                " exceeds the safe available host-memory budget " + format_bytes(host_available) + ".");
+                " exceeds 60% of available host memory (MemAvailable " + format_bytes(host_available) + ").");
         }
     }
 
@@ -1315,12 +1333,15 @@ static double prm_read_double(const std::string &path, const std::string &key, d
 
 /* Integrated post-processing: filter freq_xcorr.dat (correlation + peak-SNR +
  * search-boundary), convert pixel offsets to metres, grid, and geocode via
- * proj_ra2ll.csh.  Runs automatically when a trans.dat exists in the current
- * directory, so no manual pot_geocode.csh step is required. */
+ * proj_ra2ll.csh.  Opt-in via -geocode and requires a trans.dat in the
+ * current directory; replaces the manual pot_geocode.csh step. */
 static void run_postprocess(const st_xcorr &xc, const char *master_prm,
                             const std::vector<int> &xpos, const std::vector<int> &ypos) {
     if (!xc.do_geocode) return;
-    if (!std::ifstream("trans.dat").good()) return;   /* no trans.dat -> silently skip */
+    if (!std::ifstream("trans.dat").good()) {
+        std::fprintf(stderr, "xcorr3: -geocode requested but no trans.dat in the current directory; skipping geocode\n");
+        return;
+    }
     if (xpos.empty() || ypos.empty()) return;
 
     double PRF = prm_read_double(master_prm, "PRF", 0.0);
@@ -1648,6 +1669,19 @@ int main(int argc, char **argv) {
                         render_progress(processed_patches, total_patches, start_time, processed_patches == total_patches);
                         last_progress = now;
                     }
+                }
+
+                /* GPU load headroom: on a single GPU that also drives the display,
+                 * back-to-back kernels starve the desktop compositor (screen
+                 * freezes) and hold the card at max power/heat. Drain the queue
+                 * and rest briefly every throttle_every patches so the display
+                 * gets GPU time and thermals/power ease off. Skipped entirely
+                 * when throttle_ms == 0 (e.g. display on the iGPU). */
+                if (xcorr.throttle_ms > 0 &&
+                    processed_patches != total_patches &&
+                    processed_patches % static_cast<size_t>(xcorr.throttle_every) == 0) {
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    usleep(static_cast<useconds_t>(xcorr.throttle_ms) * 1000);
                 }
             }
         }
